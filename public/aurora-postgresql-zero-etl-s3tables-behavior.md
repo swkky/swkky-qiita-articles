@@ -7,7 +7,7 @@ tags:
   - S3Tables
   - iceberg
 private: false
-updated_at: '2026-12-07T11:21:46+09:00'
+updated_at: '2026-12-08T11:10:14+09:00'
 id: e609aa99dcc6dfe6768d
 organization_url_name: null
 slide: false
