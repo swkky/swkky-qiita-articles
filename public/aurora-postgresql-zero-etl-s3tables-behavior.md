@@ -1,5 +1,5 @@
 ---
-title: 【プレビュー検証】Aurora PostgreSQL → S3 Tables ゼロ ETL の中身を覗いてみた
+title: 【プレビュー検証】Aurora PostgreSQL → S3 Tables ゼロ ETL の処理を覗いてみた
 tags:
   - AWS
   - Aurora
@@ -65,12 +65,12 @@ INSERT INTO sales.members (member_id, name, email, rank, updated_at) VALUES
 
 ## 全体像
 
-統合はソースの変更をまず Iceberg テーブルの `staging` ブランチに書き込み、その後 `main` ブランチに公開していました。普通にクエリして見えるのは `main` です。
+以下の図がゼロ ETL 統合による Aurora PostgreSQL テーブルのレプリケーションの流れです。
 
 ```mermaid
 flowchart LR
   A[("Aurora PostgreSQL<br/>mydb.sales.members")] -->|CDC| B["ゼロ ETL 統合"]
-  subgraph T["S3 Tables: my-table-bucket / analytics_mydb / sales_members"]
+  subgraph T["S3 テーブルバケット: my-table-bucket"]
     S["staging ブランチ<br/>(統合が書き込む)"] -->|公開| M["main ブランチ<br/>(クエリで見える)"]
   end
   B --> S
@@ -347,7 +347,7 @@ equality delete は、それより前に書かれたデータファイルのう�
 
 ### 書き込みの方式
 
-検証では、統合はすべての操作を「equality delete + 新しい行」で書き込んでいました。INSERT でも、同じ主キーの行を消す equality delete が付いていました。
+ゼロ ETL 統合はすべての操作を「equality delete + 新しい行」で書き込んでいました。
 
 ```mermaid
 flowchart TB
@@ -371,7 +371,8 @@ flowchart TB
 
 ### ソースから main に見えるまでの時間
 
-各操作は、まず `staging` にスナップショットが作られ、別のスナップショット ID で `main` に公開されていました。
+各操作は、まず `staging` にスナップショットが作られ、別のスナップショット ID で `main` に公開される流れになっていました。
+
 
 | 操作 | ソースのコミット | staging | main に公開 | ソースから main まで |
 | --- | --- | --- | --- | --- |
@@ -387,7 +388,9 @@ flowchart TB
 `$snapshots` メタデータテーブルで、スナップショットごとの summary を確認しました。staging のスナップショットも混ざるため、`$history` と結合して main の系列かどうか (`is_current_ancestor`) を付けています。
 
 ```sql
-SELECT s.committed_at, s.snapshot_id, s.parent_id,
+SELECT s.committed_at,
+       concat(substr(CAST(s.snapshot_id AS varchar), 1, 4), '...', substr(CAST(s.snapshot_id AS varchar), -4)) AS snapshot_id,
+       concat(substr(CAST(s.parent_id AS varchar), 1, 4), '...', substr(CAST(s.parent_id AS varchar), -4)) AS parent_id,
        h.is_current_ancestor AS on_main,
        s.operation,
        s.summary['added-records'] AS add_rec,
@@ -402,19 +405,19 @@ JOIN "sales_members$history" h ON s.snapshot_id = h.snapshot_id
 ORDER BY s.committed_at;
 ```
 
-結果は次のとおりです。時刻は UTC で、`src_ts` は読みやすいように UTC の時刻に換算した値を括弧で併記しています。
+結果は次のとおりです。
 
 | committed_at | snapshot_id | parent_id | on_main | operation | add_rec | add_eq | ins | upd | del | ckpt | src_ts |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 04:47:41.590 | 3651303624479529228 | | true | overwrite | 5 | | | | | | |
-| 05:39:53.554 | 7031929723838493474 | 3651303624479529228 | false | overwrite | 1 | 1 | 1 | 0 | 0 | 56 | 1796276327000 (05:38:47) |
-| 05:39:54.024 | 8370555015175964117 | 3651303624479529228 | true | overwrite | 1 | 1 | 1 | 0 | 0 | 56 | 1796276327000 (05:38:47) |
-| 05:45:53.675 | 7743129984597987442 | 7031929723838493474 | false | overwrite | 1 | 1 | 1 | 1 | 0 | 62 | 1796276665000 (05:44:25) |
-| 05:47:53.622 | 8493794405296117796 | 8370555015175964117 | true | overwrite | 1 | 1 | 1 | 1 | 0 | 62 | 1796276665000 (05:44:25) |
-| 05:52:53.568 | 75230637239805630 | 7743129984597987442 | false | overwrite | 1 | 1 | 1 | 2 | 0 | 69 | 1796277100000 (05:51:40) |
-| 05:52:53.907 | 3325149557692664404 | 8493794405296117796 | true | overwrite | 1 | 1 | 1 | 2 | 0 | 69 | 1796277100000 (05:51:40) |
-| 05:56:53.481 | 6718514539899643120 | 75230637239805630 | false | delete | | 1 | 1 | 2 | 1 | 73 | 1796277322000 (05:55:22) |
-| 05:58:53.602 | 1110636334407559590 | 3325149557692664404 | true | delete | | 1 | 1 | 2 | 1 | 73 | 1796277322000 (05:55:22) |
+| 04:47:41.590 | 3651...9228 | | true | overwrite | 5 | | | | | | |
+| 05:39:53.554 | 7031...3474 | 3651...9228 | false | overwrite | 1 | 1 | 1 | 0 | 0 | 56 | 05:38:47 |
+| 05:39:54.024 | 8370...4117 | 3651...9228 | true | overwrite | 1 | 1 | 1 | 0 | 0 | 56 | 05:38:47 |
+| 05:45:53.675 | 7743...7442 | 7031...3474 | false | overwrite | 1 | 1 | 1 | 1 | 0 | 62 | 05:44:25 |
+| 05:47:53.622 | 8493...7796 | 8370...4117 | true | overwrite | 1 | 1 | 1 | 1 | 0 | 62 | 05:44:25 |
+| 05:52:53.568 | 7523...5630 | 7743...7442 | false | overwrite | 1 | 1 | 1 | 2 | 0 | 69 | 05:51:40 |
+| 05:52:53.907 | 3325...4404 | 8493...7796 | true | overwrite | 1 | 1 | 1 | 2 | 0 | 69 | 05:51:40 |
+| 05:56:53.481 | 6718...3120 | 7523...5630 | false | delete | | 1 | 1 | 2 | 1 | 73 | 05:55:22 |
+| 05:58:53.602 | 1110...9590 | 3325...4404 | true | delete | | 1 | 1 | 2 | 1 | 73 | 05:55:22 |
 
 1 行目が初回同期で、その後はソースの操作 1 回につき `on_main = false` (staging) と `on_main = true` (main) のスナップショットが 2 つずつ作られていました。
 
@@ -446,13 +449,15 @@ flowchart LR
 DELETE の後に実行した結果は次のとおりです。main と staging は、それぞれ上の一覧で各系列の最後のスナップショットを指していました。
 
 ```sql
-SELECT name, type, snapshot_id FROM "sales_members$refs";
+SELECT name, type,
+       concat(substr(CAST(snapshot_id AS varchar), 1, 4), '...', substr(CAST(snapshot_id AS varchar), -4)) AS snapshot_id
+FROM "sales_members$refs";
 ```
 
 | name | type | snapshot_id |
 | --- | --- | --- |
-| staging | BRANCH | 6718514539899643120 |
-| main | BRANCH | 1110636334407559590 |
+| staging | BRANCH | 6718...3120 |
+| main | BRANCH | 1110...9590 |
 
 ### summary に入っていた統合独自のキー
 
@@ -480,7 +485,6 @@ SELECT name, type, snapshot_id FROM "sales_members$refs";
 | 書き込み方式 | すべての操作を equality delete で表現していた。INSERT と UPDATE は `overwrite`、DELETE は `delete` |
 | ブランチ | `staging` に書いてから `main` に公開していた。`$snapshots` を見るときは main の系列に絞る |
 | 反映の遅延 | ソースのコミットから main まで約 1 分から 3 分半 |
-| summary | `integration.last_source_commit_ts_ms`、`checkpoint_id`、操作別の累積件数が入っていた。DELETE された主キーは入っていなかった |
 
 ## 参考リンク
 
